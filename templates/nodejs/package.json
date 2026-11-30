@@ -1,0 +1,8 @@
+{
+  "name": "codeblip-node-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  }
+}

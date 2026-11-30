@@ -1,0 +1,8 @@
+**/node_modules/
+**/dist/
+frontend/.next/
+backend/.env
+frontend/.env.local
+workspaces/*/
+extension/*.vsix
+extension/.tmp/

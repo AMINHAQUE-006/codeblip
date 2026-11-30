@@ -1,0 +1,53 @@
+{
+  "name": "codeblip-classroom",
+  "displayName": "CodeBlip Classroom",
+  "description": "Classroom controls for CodeBlip code-server",
+  "version": "0.1.1",
+  "publisher": "codeblip",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.96.0" },
+  "capabilities": { "untrustedWorkspaces": { "supported": true } },
+  "main": "./dist/extension.js",
+  "activationEvents": ["*"],
+  "contributes": {
+    "configurationDefaults": { "workbench.colorTheme": "Dark Modern" },
+    "viewsContainers": { "activitybar": [{ "id": "codeblip", "title": "CodeBlip", "icon": "resources/codeblip.svg" }] },
+    "views": { "codeblip": [{ "id": "codeblip.classroom", "name": "Classroom" }] },
+    "commands": [
+      { "command": "codeblip.refresh", "title": "Refresh Classroom" },
+      { "command": "codeblip.announce", "title": "Send Announcement" },
+      { "command": "codeblip.push", "title": "Push Starter File" },
+      { "command": "codeblip.openFile", "title": "Open Participant File" },
+      { "command": "codeblip.createFile", "title": "Create Participant File" },
+      { "command": "codeblip.renameFile", "title": "Rename Participant File" },
+      { "command": "codeblip.deleteFile", "title": "Delete Participant File" },
+      { "command": "codeblip.leave", "title": "Leave Room" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "codeblip.refresh", "when": "view == codeblip.classroom", "group": "navigation" },
+        { "command": "codeblip.announce", "when": "view == codeblip.classroom && codeblip.isOwner", "group": "navigation" },
+        { "command": "codeblip.push", "when": "view == codeblip.classroom && codeblip.isOwner", "group": "navigation" }
+      ],
+      "view/item/context": [
+        { "command": "codeblip.openFile", "when": "view == codeblip.classroom && viewItem == remoteFile" },
+        { "command": "codeblip.createFile", "when": "view == codeblip.classroom && (viewItem == participant || viewItem == remoteDirectory)" },
+        { "command": "codeblip.renameFile", "when": "view == codeblip.classroom && viewItem == remoteFile" },
+        { "command": "codeblip.deleteFile", "when": "view == codeblip.classroom && viewItem == remoteFile" }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit && esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --define:navigator=undefined --outfile=dist/extension.js",
+    "package:vsix": "npm run build && vsce package --no-dependencies -o codeblip-classroom.vsix"
+  },
+  "dependencies": { "socket.io-client": "^4.8.1" },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/vscode": "^1.96.0",
+    "@vscode/vsce": "^3.6.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5"
+  }
+}
