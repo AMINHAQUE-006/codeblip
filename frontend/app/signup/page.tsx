@@ -5,5 +5,9 @@ import { AuthForm } from "@/components/AuthForm";
 
 export default async function Signup() {
   if (await currentUser()) redirect("/");
-  return <Shell><AuthForm mode="signup" /></Shell>;
+  return (
+    <Shell>
+      <AuthForm mode="signup" />
+    </Shell>
+  );
 }
