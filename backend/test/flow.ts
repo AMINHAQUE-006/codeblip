@@ -4,13 +4,11 @@ import { lstat, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import mongoose from "mongoose";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { connectDatabase, Participant, Room, Session, User, Workspace } from "../src/models.js";
-import { ideRoot, ideUrl, production, workspaceRoot } from "../src/config.js";
+import { connectDatabase, Announcement, Participant, Room, Session, User, Workspace } from "../src/models.js";
+import { production, workspaceRoot } from "../src/config.js";
 
 if (production) throw new Error("Run the development flow test on localhost.");
 const origin = process.env.APP_ORIGIN || "http://localhost:3000";
-const password = process.env.CODE_SERVER_PASSWORD;
-if (!password) throw new Error("Set CODE_SERVER_PASSWORD to the local IDE password for the browser test.");
 if (!["localhost", "127.0.0.1"].includes(new URL(origin).hostname)) throw new Error("Local classroom URL required.");
 
 const runId = randomUUID();
@@ -38,24 +36,12 @@ async function login(page: Page, email: string, value: string) {
   await page.getByRole("heading", { name: "Your classroom." }).waitFor();
 }
 async function verifyIDE(page: Page, roomId: string, userId: string, role: "owner" | "participant") {
-  await page.waitForURL(url => url.origin === ideUrl.origin, { timeout: 45000 });
-  const field = page.locator('input[name="password"]');
-  if (new URL(page.url()).pathname.endsWith("/login")) {
-    await field.fill(password!);
-    await field.press("Enter");
-  }
-  const expected = path.posix.join(ideRoot.replaceAll("\\", "/"), roomId, userId);
-  await page.waitForURL(url => url.searchParams.get("folder") === expected);
-  await page.locator(".monaco-workbench").waitFor({ timeout: 60000 });
-  const trust = page.getByRole("button", { name: /yes, i trust/i });
-  if (await trust.isVisible()) await trust.click();
-  await page.getByRole("treeitem", { name: /package\.json/i }).first().waitFor({ timeout: 45000 });
-  const activity = page.locator('.activitybar [aria-label^="CodeBlip"]').first();
-  await activity.waitFor({ timeout: 45000 });
-  await activity.click();
-  await page.locator(".sidebar").getByText("Participants", { exact: true }).waitFor({ timeout: 45000 });
-  await page.locator(".sidebar").getByText("Connected", { exact: true }).waitFor({ timeout: 45000 });
-  if (role === "participant") await page.locator(".sidebar").getByText("Leave room", { exact: true }).waitFor();
+  await page.waitForURL(origin + "/classroom/" + roomId + "/editor");
+  await page.locator(".monaco-editor").first().waitFor({timeout:90000});
+  await page.getByText("Connected",{exact:true}).waitFor({timeout:30000});
+  if(role==="owner") assert.equal(await page.getByLabel("Viewing workspace").inputValue(),userId);
+  else await page.getByRole("button",{name:"Leave classroom",exact:true}).waitFor();
+
 }
 async function logout(page: Page) {
   await page.goto(origin);
@@ -129,20 +115,34 @@ try {
   await verifyIDE(student, room.id, studentUser.id, "participant");
   const reopened = await owner.request.post(origin + "/api/rooms/" + room.id + "/open", { headers, data: {} });
   assert.equal(reopened.status(), 200);
-  await owner.goto((await reopened.json()).ideUrl);
+  await owner.goto(origin + (await reopened.json()).editorPath);
   await verifyIDE(owner, room.id, adminUser.id, "owner");
-  await owner.locator(".sidebar").getByText("Participants", { exact: true }).click();
-  const studentTree = owner.getByRole("treeitem", { name: new RegExp(studentUser.name, "i") });
-  await studentTree.waitFor();
-  await studentTree.locator(".monaco-tl-twistie").click();
-  await owner.locator(".sidebar").getByText("index.html", { exact: true }).click();
-  await owner.locator(".tabs-container").getByText(/index\.html/).waitFor();
+  await owner.getByLabel("Viewing workspace").selectOption(studentUser.id);
+  const editor=student.locator(".monaco-editor").first();
+  await editor.click();
+  const source = 'import React from "react"; import {createRoot} from "react-dom/client"; console.log("student console"); createRoot(document.getElementById("root")).render(<h1>Student preview</h1>);';
+  await student.keyboard.press("ControlOrMeta+a");await student.keyboard.insertText(source);
+  await owner.locator(".view-lines").getByText(/Student preview/).first().waitFor();
+  await student.getByRole("button",{name:"Run code",exact:true}).click();
+  await student.frameLocator('iframe[title="Project preview"]').getByRole("heading",{name:"Student preview"}).waitFor({timeout:90000});
+  await student.getByRole("button",{name:"Console",exact:true}).click();
+  await student.locator(".output-log pre").getByText("student console",{exact:true}).or(student.locator(".output-log pre").filter({hasText:"student console"})).first().waitFor();
+  await owner.locator(".monaco-editor").first().click();
+  await owner.keyboard.press("ControlOrMeta+a");await owner.keyboard.insertText("// Owner review");
+  await owner.keyboard.press("ControlOrMeta+s");
+  await student.locator(".view-lines").getByText(/Owner review/).first().waitFor();
+  await student.reload();await verifyIDE(student,room.id,studentUser.id,"participant");
+  await student.locator(".view-lines").getByText(/Owner review/).first().waitFor();
+  await owner.getByRole("button",{name:"Announcements",exact:true}).click();
+  await owner.getByLabel("Message",{exact:true}).fill("Class exercise ready");
+  await owner.getByRole("button",{name:"Send announcement"}).click();
+  await student.getByRole("status").filter({hasText:"Class exercise ready"}).waitFor();
   const ownerFiles = await Workspace.findOne({ roomId: room.id, userId: adminUser.id }).orFail();
   const files = await Workspace.findOne({ roomId: room.id, userId: studentUser.id }).orFail();
   assert.notEqual(files.workspacePath, ownerFiles.workspacePath);
   assert.equal(files.workspacePath, path.join(await realpath(workspaceRoot), room.id, studentUser.id));
   const main = path.join(files.workspacePath, "src/main.jsx");
-  assert.match(await readFile(main, "utf8"), /createRoot/);
+  assert.match(await readFile(main, "utf8"), /Owner review/);
   await writeFile(main, "// changed by the flow test\n");
   await rm(path.join(files.workspacePath, "index.html"));
   const joins = await Promise.all([1, 2, 3].map(() => student.request.post(origin + "/api/rooms/join", { headers, data: { code: room.code } })));
@@ -153,7 +153,7 @@ try {
   assert.equal(await Participant.countDocuments({ roomId: room.id }), 2);
   assert.equal(await Workspace.countDocuments({ roomId: room.id }), 2);
   assert.equal((await student.request.post(origin + "/api/rooms/join", { headers, data: { code: "../bad" } })).status(), 400);
-  console.log("PASS  Seeded student joins in the browser, sees starter files in VS Code, and preserves edits on concurrent rejoin");
+  console.log("PASS  Seeded student joins in the browser, opens the native editor, and preserves edits on concurrent rejoin");
 
   for (const [environment, starter] of [["html-css-js", "index.html"], ["nodejs", "index.js"]]) {
     const result = await owner.request.post(origin + "/api/rooms", { headers, data: { name: roomName, environment } });
@@ -161,6 +161,17 @@ try {
     const entry = await result.json();
     const seeded = await Workspace.findOne({ roomId: entry.room.id, userId: adminUser.id }).orFail();
     assert.ok((await readFile(path.join(seeded.workspacePath, starter))).length > 0);
+    await owner.goto(origin+entry.editorPath);
+    await verifyIDE(owner,entry.room.id,adminUser.id,"owner");
+    await owner.getByRole("button",{name:"Run code"}).click();
+    if(environment==="html-css-js") {
+      const frame=owner.frameLocator('iframe[title="Project preview"]');
+      await frame.getByRole("button",{name:"Say hello"}).click();
+      await frame.getByText("Hello from your personal workspace!").waitFor();
+      assert.equal(await frame.locator("body").evaluate(()=>{try{return document.cookie;}catch{return "isolated";}}),"isolated");
+    } else if(process.env.NODE_RUNNER==="docker"){
+      await owner.locator(".output-log pre").filter({hasText:"Hello, CodeBlip!"}).waitFor();
+    } else await owner.getByText(/Node.js execution is unavailable/).waitFor();
   }
   console.log("PASS  HTML/CSS/JavaScript and Node.js templates initialize");
 } finally {
@@ -175,6 +186,7 @@ try {
     const directory = path.resolve(root, id);
     if (!/^[a-f0-9]{24}$/.test(id) || path.dirname(directory) !== root) throw new Error("Unexpected fixture path");
     await rm(directory, { recursive: true, force: true });
+    await Announcement.deleteMany({roomId:room._id});
     await Workspace.deleteMany({ roomId: room._id });
     await Participant.deleteMany({ roomId: room._id });
     await Room.deleteOne({ _id: room._id, name: roomName });

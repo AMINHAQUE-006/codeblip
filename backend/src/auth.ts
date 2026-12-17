@@ -30,7 +30,7 @@ async function verifyPassword(password: string, hash: string) {
   return timingSafeEqual(key, Buffer.from(expected, "hex"));
 }
 
-function sessionDigest(req: Request) {
+function sessionDigest(req: { headers: { cookie?: string } }) {
   const token = req.headers.cookie?.match(/(?:^|;\s*)codeblip_session=([a-f0-9]{64})(?:;|$)/)?.[1];
   return token ? digest(token) : undefined;
 }
@@ -48,14 +48,18 @@ async function setSession(req: Request, res: Response, userId: Types.ObjectId) {
 }
 
 export async function authenticated(req: Request, res: Response, next: NextFunction) {
-  const value = sessionDigest(req);
+  res.locals.user = await websiteUser(req.headers.cookie);
+  next();
+}
+
+export async function websiteUser(cookie: string | undefined) {
+  const value = sessionDigest({ headers: { cookie } });
   if (value) {
     const session = await Session.findOne({ digest: value, expiresAt: { $gt: new Date() } }).lean();
     if (session) {
       const user = await User.findOne({ _id: session.userId, ...(production && { developmentOnly: { $ne: true } }) }).lean();
       if (user) {
-        res.locals.user = publicUser(user);
-        return next();
+        return publicUser(user);
       }
     }
   }

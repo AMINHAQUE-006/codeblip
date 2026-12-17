@@ -158,7 +158,7 @@ async function ensureIdeSession(
 async function completeEntry(room: RoomRecord, userId: string) {
   const roomId = room._id.toString();
   const environment = room.environment as Environment;
-  const { workspacePath, ideUrl } = await provision(
+  const { workspacePath } = await provision(
     roomId,
     userId,
     environment,
@@ -176,7 +176,7 @@ async function completeEntry(room: RoomRecord, userId: string) {
     { upsert: true, runValidators: true },
   );
   await ensureIdeSession(roomId, userId, workspacePath);
-  return { room: summary(room), roomRole, ideUrl };
+  return { room: summary(room), roomRole, editorPath: `/classroom/${roomId}/editor` };
 }
 
 async function createOrResume(

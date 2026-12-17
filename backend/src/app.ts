@@ -4,7 +4,7 @@ import { auth } from "./auth.js";
 import { rooms } from "./rooms.js";
 import { HttpError } from "./http.js";
 import { appOrigins } from "./config.js";
-import { ide } from "./ide.js";
+import { webIde, legacyIde } from "./ide.js";
 
 export const app = express();
 app.disable("x-powered-by");
@@ -14,7 +14,7 @@ app.use("/api", (_req, res, next) => {
 });
 app.use("/api", (req, _res, next) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
-    if (req.path.startsWith("/ide/")) return next();
+    if (req.path.startsWith("/ide/") && req.get("authorization")?.startsWith("Bearer ")) return next();
     const origin = req.get("origin");
     if (
       req.get("x-codeblip-request") !== "1" ||
@@ -33,7 +33,8 @@ app.use("/api", (req, _res, next) => {
 app.use(express.json({ limit: "1mb" }));
 app.use("/api/auth", auth);
 app.use("/api/rooms", rooms);
-app.use("/api/ide", ide);
+app.use("/api/rooms/:roomId/ide", webIde);
+app.use("/api/ide", legacyIde);
 app.use((_req, res) => {
   res.status(404).json({ error: "Endpoint not found." });
 });
@@ -52,6 +53,8 @@ const errors: ErrorRequestHandler = (error, _req, res, _next) => {
     res
       .status(error.status)
       .json({ error: "The request body is invalid or too large." });
+  } else if (["EEXIST", "ENOTEMPTY"].includes(error.code)) {
+    res.status(409).json({ error: "Destination already exists or folder is not empty." });
   } else if (error.code === "ENOENT") {
     res.status(404).json({ error: "File or folder not found." });
   } else {

@@ -8,7 +8,7 @@ import {
   rm,
 } from "node:fs/promises";
 import path from "node:path";
-import { ideRoot, ideUrl, templateRoot, workspaceRoot } from "./config.js";
+import { templateRoot, workspaceRoot } from "./config.js";
 import { environments, type Environment } from "./models.js";
 
 async function safeDirectory(directory: string, root: string) {
@@ -66,12 +66,5 @@ export async function provision(
       await rm(staging, { recursive: true, force: true });
     }
   }
-  const url = new URL(ideUrl);
-  const editorPath = path.posix.join(
-    ideRoot.replaceAll("\\", "/"),
-    roomId,
-    userId,
-  );
-  url.searchParams.set("folder", editorPath);
-  return { workspacePath: directory, ideUrl: url.href };
+  return { workspacePath: directory };
 }

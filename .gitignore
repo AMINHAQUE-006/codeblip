@@ -6,3 +6,6 @@ frontend/.env.local
 workspaces/*/
 extension/*.vsix
 extension/.tmp/
+
+frontend/public/editor-assets/
+frontend/*.tsbuildinfo

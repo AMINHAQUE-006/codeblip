@@ -5,7 +5,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "CodeBlip · Coding classroom",
-  description: "Create a coding room and open your own VS Code workspace in the browser.",
+  description: "Create a coding room and open your own coding workspace in the browser.",
 };
 
 export default async function Layout({ children }: Readonly<{ children: React.ReactNode }>) {

@@ -1,17 +1,19 @@
-import { createHash } from "node:crypto";
+import { membership, workspace, visibleName, type Identity } from "./workspace-access.js";
+import { authenticated } from "./auth.js";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
   readFile,
   readdir,
-  realpath,
+  rmdir,
   rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { Router, type Request } from "express";
+import { Router, type RequestHandler } from "express";
 import { z } from "zod";
 import {
   Announcement,
@@ -19,10 +21,10 @@ import {
   Participant,
   Room,
   User,
-  Workspace,
+
 } from "./models.js";
 import { HttpError } from "./http.js";
-import { disconnectMember, emitRoom, isOnline } from "./realtime.js";
+import { disconnectMember, emitRoom, emitWorkspace, isOnline } from "./realtime.js";
 
 const id = z.string().regex(/^[a-f0-9]{24}$/);
 const relative = z
@@ -35,10 +37,7 @@ const relative = z
       !value.startsWith("/") &&
       value
         .split("/")
-        .every(
-          (part) =>
-            part && part !== "." && part !== ".." && part !== ".codeblip",
-        ),
+        .every(visibleName),
     "Invalid file path.",
   );
 const fileBody = z
@@ -66,29 +65,7 @@ export async function ideIdentity(token: unknown) {
   if (!session) return null;
   const roomId = session.roomId.toString(),
     userId = session.userId.toString();
-  const [membership, room] = await Promise.all([
-    Participant.findOne({ roomId, userId }).lean(),
-    Room.findById(roomId).lean(),
-  ]);
-  if (!membership || !room) return null;
-  return { roomId, userId, role: membership.roomRole, room };
-}
-type Identity = NonNullable<Awaited<ReturnType<typeof ideIdentity>>>;
-
-async function workspace(identity: Identity, userId: string) {
-  if (userId !== identity.userId && identity.role !== "owner")
-    throw new HttpError(
-      403,
-      "Only the room owner can access participant files.",
-    );
-  if (!(await Participant.exists({ roomId: identity.roomId, userId })))
-    throw new HttpError(404, "Participant not found.");
-  const record = await Workspace.findOne({
-    roomId: identity.roomId,
-    userId,
-  }).lean();
-  if (!record) throw new HttpError(404, "Workspace not found.");
-  return realpath(record.workspacePath);
+  return membership(roomId, userId);
 }
 
 async function safePath(root: string, name: string, mustExist = true) {
@@ -99,7 +76,7 @@ async function safePath(root: string, name: string, mustExist = true) {
     try {
       const info = await lstat(current);
       if (
-        info.isSymbolicLink() ||
+        info.isSymbolicLink() || (info.isFile() && info.nlink > 1) ||
         (!info.isDirectory() && i < parts.length - 1)
       )
         throw new HttpError(400, "Linked paths are unavailable.");
@@ -117,6 +94,8 @@ async function safePath(root: string, name: string, mustExist = true) {
 
 async function currentVersion(file: string) {
   try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > 700_000) throw new HttpError(400, "Expected an editable file.");
     return hash(await readFile(file));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -129,8 +108,12 @@ function requireOwner(identity: Identity) {
     throw new HttpError(403, "Only the room owner can do that.");
 }
 
-export const ide = Router();
-ide.use(async (req, res, next) => {
+import { runNode } from "./node-runner.js";
+import { projectFiles } from "./project.js";
+
+export const legacyIde = Router();
+export const ide = Router({ mergeParams: true });
+legacyIde.use(async (req, res, next) => {
   try {
     const identity = await ideIdentity(
       req.get("authorization")?.replace(/^Bearer /, ""),
@@ -146,6 +129,31 @@ ide.use(async (req, res, next) => {
     next(error);
   }
 });
+
+export const webIde = Router({ mergeParams: true });
+webIde.use(authenticated, async (req, res, next) => {
+  res.locals.ide = await membership(id.parse(req.params.roomId), res.locals.user.id);
+  next();
+});
+webIde.use(ide);
+legacyIde.use(ide);
+
+// Compare versions and commit filesystem mutations in order in the single API process.
+const pending = new Map<string, Promise<void>>();
+function mutation(handler: RequestHandler): RequestHandler {
+  return async (req, res, next) => {
+    const { roomId } = res.locals.ide as Identity;
+    const previous = pending.get(roomId) ?? Promise.resolve();
+    const operation = previous.then(async () => {
+      const identity = res.locals.ide as Identity;
+      res.locals.ide = await membership(roomId, identity.userId);
+      await handler(req, res, next);
+    });
+    const tail = operation.catch(() => {});
+    pending.set(roomId, tail);
+    try { await operation; } finally { if (pending.get(roomId) === tail) pending.delete(roomId); }
+  };
+}
 
 ide.get("/context", async (_req, res) => {
   const identity = res.locals.ide as Identity;
@@ -206,9 +214,17 @@ ide.post("/announcements", async (req, res) => {
   res.status(201).json({ id: entry.id });
 });
 
+ide.get("/project", async (req,res) => {
+  const userId = id.parse(req.query.userId);
+  res.json({files:await projectFiles(await workspace(res.locals.ide, userId))});
+});
+ide.post("/run", async (req,res) => {
+  const {userId} = z.object({userId:id}).strict().parse(req.body);
+  const root = await workspace(res.locals.ide,userId);
+  res.json(await runNode(await projectFiles(root)));
+});
 ide.get("/tree", async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const { userId, path: name } = z
     .object({ userId: id, path: relative.optional() })
     .parse(req.query);
@@ -219,7 +235,7 @@ ide.get("/tree", async (req, res) => {
   const entries = await readdir(folder, { withFileTypes: true });
   res.json({
     entries: entries
-      .filter((e) => e.name !== ".codeblip" && !e.isSymbolicLink())
+      .filter((e) => visibleName(e.name) && (e.isDirectory() || e.isFile()))
       .map((e) => ({
         name: e.name,
         type: e.isDirectory() ? "directory" : "file",
@@ -228,10 +244,11 @@ ide.get("/tree", async (req, res) => {
 });
 ide.get("/file", async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const { userId, path: name } = target.parse(req.query);
   const file = await safePath(await workspace(identity, userId), name);
-  if (!(await stat(file)).isFile())
+  const info = await stat(file);
+  if (info.size > 700_000) throw new HttpError(413, "File is too large.");
+  if (!info.isFile())
     throw new HttpError(400, "Expected a file.");
   const content = await readFile(file);
   if (content.length > 700_000)
@@ -249,9 +266,8 @@ ide.get("/file", async (req, res) => {
   }
   res.json({ content: text, version: hash(content) });
 });
-ide.put("/file", async (req, res) => {
+ide.put("/file", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const { userId, path: name, content, version } = fileBody.parse(req.body);
   if (!version)
     throw new HttpError(428, "Read the file version before saving.");
@@ -264,17 +280,20 @@ ide.put("/file", async (req, res) => {
   const data = Buffer.from(content, "utf8");
   if (data.length > 700_000)
     throw new HttpError(413, "File is too large for classroom editing.");
-  await writeFile(file, data);
-  emitRoom(identity.roomId, "workspaceChanged", {
+  const temp = path.join(path.dirname(file), ".codeblip-" + randomUUID());
+  try {
+    await writeFile(temp, data, { flag: "wx", mode: 0o600 });
+    await rename(temp, file);
+  } finally { await rm(temp, { force: true }); }
+  emitWorkspace(identity.roomId, userId, {
     userId,
     path: name,
     action: "change",
   });
   res.json({ version: hash(data) });
-});
-ide.post("/file", async (req, res) => {
+}));
+ide.post("/file", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const { userId, path: name, content } = fileBody.parse(req.body);
   if (Buffer.byteLength(content, "utf8") > 700_000)
     throw new HttpError(413, "File is too large for classroom editing.");
@@ -287,16 +306,15 @@ ide.post("/file", async (req, res) => {
       throw new HttpError(409, "A file already exists there.");
     throw error;
   }
-  emitRoom(identity.roomId, "workspaceChanged", {
+  emitWorkspace(identity.roomId, userId, {
     userId,
     path: name,
     action: "create",
   });
   res.status(201).json({ version: hash(Buffer.from(content)) });
-});
-ide.delete("/file", async (req, res) => {
+}));
+ide.delete("/file", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const {
     userId,
     path: name,
@@ -309,42 +327,56 @@ ide.delete("/file", async (req, res) => {
   if ((await currentVersion(file)) !== version)
     throw new HttpError(409, "This file changed since it was opened.");
   await rm(file);
-  emitRoom(identity.roomId, "workspaceChanged", {
+  emitWorkspace(identity.roomId, userId, {
     userId,
     path: name,
     action: "delete",
   });
   res.sendStatus(204);
-});
-ide.post("/rename", async (req, res) => {
+}));
+ide.post("/rename", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
-  requireOwner(identity);
   const {
     userId,
     path: name,
     newPath,
     version,
   } = target
-    .extend({ newPath: relative, version: z.string().regex(/^[a-f0-9]{64}$/) })
+    .extend({ newPath: relative, version: z.string().regex(/^[a-f0-9]{64}$/).optional() })
     .parse(req.body);
   const root = await workspace(identity, userId);
   const source = await safePath(root, name),
     destination = await safePath(root, newPath, false);
-  if ((await currentVersion(source)) !== version)
+  if (!(await stat(source)).isDirectory() && (await currentVersion(source)) !== version)
     throw new HttpError(409, "This file changed since it was opened.");
-  if ((await currentVersion(destination)) !== null)
+  if (await lstat(destination).then(() => true, e => { if (e.code === "ENOENT") return false; throw e; }))
     throw new HttpError(409, "The destination already exists.");
   await mkdir(path.dirname(destination), { recursive: true });
   await rename(source, destination);
-  emitRoom(identity.roomId, "workspaceChanged", {
+  emitWorkspace(identity.roomId, userId, {
     userId,
     path: name,
     newPath,
     action: "rename",
   });
   res.sendStatus(204);
-});
-ide.post("/push", async (req, res) => {
+}));
+ide.post("/folder", mutation(async (req, res) => {
+  const identity = res.locals.ide as Identity;
+  const { userId, path: name } = target.parse(req.body);
+  const directory = await safePath(await workspace(identity, userId), name, false);
+  await mkdir(directory);
+  emitWorkspace(identity.roomId, userId, { userId, path: name, action: "create" });
+  res.sendStatus(201);
+}));
+ide.delete("/folder", mutation(async (req, res) => {
+  const identity = res.locals.ide as Identity;
+  const { userId, path: name } = target.parse(req.body);
+  await rmdir(await safePath(await workspace(identity, userId), name));
+  emitWorkspace(identity.roomId, userId, { userId, path: name, action: "delete" });
+  res.sendStatus(204);
+}));
+ide.post("/push", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
   requireOwner(identity);
   const {
@@ -368,7 +400,7 @@ ide.post("/push", async (req, res) => {
     try {
       await writeFile(file, content, { flag: "wx" });
       results.push({ userId, status: "created" });
-      emitRoom(identity.roomId, "workspaceChanged", {
+      emitWorkspace(identity.roomId, userId, {
         userId,
         path: name,
         action: "create",
@@ -380,8 +412,8 @@ ide.post("/push", async (req, res) => {
     }
   }
   res.json({ results });
-});
-ide.post("/leave", async (req, res) => {
+}));
+ide.post("/leave", mutation(async (req, res) => {
   const identity = res.locals.ide as Identity;
   if (identity.role === "owner")
     throw new HttpError(403, "The room owner cannot leave the room.");
@@ -396,4 +428,4 @@ ide.post("/leave", async (req, res) => {
   disconnectMember(identity.roomId, identity.userId);
   emitRoom(identity.roomId, "membershipChanged", {});
   res.sendStatus(204);
-});
+}));

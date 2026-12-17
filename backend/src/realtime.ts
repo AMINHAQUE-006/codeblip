@@ -1,104 +1,61 @@
-import { watch, type FSWatcher } from "node:fs";
 import type { Server as HttpServer } from "node:http";
-import { Server } from "socket.io";
+import { Server, type Socket } from "socket.io";
+import { websiteUser } from "./auth.js";
 import { ideIdentity } from "./ide.js";
-import { Workspace } from "./models.js";
+import { membership } from "./workspace-access.js";
+import { appOrigins } from "./config.js";
 
-const servers: Server[] = [];
+const servers = new Set<Server>();
+const key = (roomId: string, userId: string) => roomId + ":" + userId;
 const presence = new Map<string, number>();
-const watchers = new Map<string, FSWatcher>();
-const key = (roomId: string, userId: string) => `${roomId}:${userId}`;
-export const isOnline = (roomId: string, userId: string) =>
-  (presence.get(key(roomId, userId)) || 0) > 0;
-export const emitRoom = (roomId: string, event: string, data: unknown) => {
-  for (const io of servers) io.to(`room:${roomId}`).emit(event, data);
-};
+export const isOnline = (roomId: string, userId: string) => presence.has(key(roomId, userId));
+export function emitRoom(roomId: string, event: string, data: unknown) {
+  for (const io of servers) io.to("room:" + roomId).emit(event, data);
+}
+export function emitWorkspace(roomId: string, userId: string, data: unknown) {
+  for (const io of servers) io.to(key(roomId, userId)).to("owner:" + roomId).emit("workspaceChanged", data);
+}
 export function disconnectMember(roomId: string, userId: string) {
-  for (const io of servers)
-    for (const socket of io.sockets.sockets.values()) {
-      const identity = socket.data.identity as
-        | { roomId: string; userId: string }
-        | undefined;
-      if (identity?.roomId === roomId && identity.userId === userId)
-        socket.disconnect(true);
-    }
+  for (const io of servers) io.in(key(roomId, userId)).disconnectSockets(true);
+}
+
+async function identify(socket: Socket) {
+  if (socket.handshake.auth.token) return ideIdentity(socket.handshake.auth.token);
+  const user = await websiteUser(socket.request.headers.cookie);
+  return membership(String(socket.handshake.auth.roomId), user.id);
 }
 
 export function attachRealtime(server: HttpServer) {
   const io = new Server(server, {
-    path: "/api/ide/socket.io",
-    cors: { origin: false },
-    transports: ["websocket"],
+    path: "/api/ide/socket.io", transports: ["websocket", "polling"],
+    allowRequest: (req, accept) => accept(null, !req.headers.origin || appOrigins.has(req.headers.origin)),
   });
-  servers.push(io);
+  servers.add(io);
   io.use(async (socket, next) => {
     try {
-      const identity = await ideIdentity(socket.handshake.auth.token);
-      if (!identity)
-        return next(
-          new Error("IDE session expired. Reopen the room from CodeBlip."),
-        );
+      const identity = await identify(socket);
+      if (!identity) throw new Error();
       socket.data.identity = identity;
       next();
-    } catch {
-      next(new Error("Unable to authenticate the IDE session."));
-    }
+    } catch { next(new Error("Session expired or room access denied.")); }
   });
-  io.on("connection", async (socket) => {
-    const { roomId, userId } = socket.data.identity as NonNullable<
-      Awaited<ReturnType<typeof ideIdentity>>
-    >;
+  io.on("connection", socket => {
+    const { roomId, userId, role } = socket.data.identity;
     const member = key(roomId, userId);
-    socket.join(`room:${roomId}`);
-    presence.set(member, (presence.get(member) || 0) + 1);
+    socket.join(["room:" + roomId, member]);
+    if (role === "owner") socket.join("owner:" + roomId);
+    presence.set(member, (presence.get(member) ?? 0) + 1);
     emitRoom(roomId, "presenceChanged", { userId, online: true });
-    try {
-      if (!watchers.has(member)) {
-        const workspace = await Workspace.findOne({ roomId, userId }).lean();
-        if (workspace) {
-          const watcher = watch(
-            workspace.workspacePath,
-            { recursive: true },
-            (_event, filename) => {
-              const name = filename?.toString().replaceAll("\\", "/");
-              if (
-                !name ||
-                name.startsWith(".codeblip/") ||
-                name
-                  .split("/")
-                  .some((part) => part === ".git" || part === "node_modules")
-              )
-                return;
-              emitRoom(roomId, "workspaceChanged", {
-                userId,
-                path: name,
-                action: "change",
-              });
-            },
-          );
-          watcher.on("error", () => {
-            watchers.delete(member);
-            watcher.close();
-          });
-          watchers.set(member, watcher);
-        }
-      }
-    } catch {
-      /* Presence still works if filesystem notifications are unavailable. */
-    }
-    const validation = setInterval(async () => {
-      if (!(await ideIdentity(socket.handshake.auth.token)))
-        socket.disconnect(true);
-    }, 60_000);
-    socket.on("disconnect", () => {
+    const validation = setInterval(() => {
+      void identify(socket).then(identity => {
+        if (!identity || identity.role !== role) socket.disconnect(true);
+      }).catch(() => socket.disconnect(true));
+    }, 15000);
+    socket.once("disconnect", () => {
       clearInterval(validation);
-      const count = (presence.get(member) || 1) - 1;
-      if (count > 0) presence.set(member, count);
-      else {
-        presence.delete(member);
-        watchers.get(member)?.close();
-        watchers.delete(member);
-      }
+      const count = (presence.get(member) ?? 1) - 1;
+      if (count) presence.set(member, count);
+      else presence.delete(member);
       emitRoom(roomId, "presenceChanged", { userId, online: count > 0 });
     });
   });

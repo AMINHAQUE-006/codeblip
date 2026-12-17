@@ -1,0 +1,12 @@
+import { cp, mkdir, copyFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { build } from "esbuild";
+const require = createRequire(import.meta.url);
+const root = fileURLToPath(new URL("../",import.meta.url));
+const out = path.join(root,"public/editor-assets");
+await mkdir(out,{recursive:true});
+await cp(path.join(path.dirname(require.resolve("monaco-editor/package.json")),"min/vs"),path.join(out,"vs"),{recursive:true});
+await copyFile(require.resolve("esbuild-wasm/esbuild.wasm"),path.join(out,"esbuild.wasm"));
+await build({stdin:{contents:'window.CodeBlipReact = {react:require("react"),client:require("react-dom/client"),dom:require("react-dom"),jsx:require("react/jsx-runtime")}',resolveDir:root},bundle:true,minify:true,platform:"browser",define:{"process.env.NODE_ENV":'"production"'},outfile:path.join(out,"react.js")});

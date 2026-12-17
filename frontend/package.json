@@ -6,15 +6,25 @@
     "dev": "next dev --hostname 127.0.0.1 --port 3000",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1 --port 3000",
-    "lint": "eslint app components lib"
+    "lint": "eslint app components lib",
+    "postinstall": "node scripts/editor-assets.mjs",
+    "prebuild": "node scripts/editor-assets.mjs",
+    "predev": "node scripts/editor-assets.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.2.5",
+    "@monaco-editor/react": "^4.7.0",
     "daisyui": "^5.7.17",
+    "esbuild": "^0.28.2",
+    "esbuild-wasm": "^0.28.2",
     "lucide-react": "^1.31.0",
+    "monaco-editor": "^0.52.2",
     "next": "^16.4.6",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "react-resizable-panels": "^4.27.4",
+    "socket.io-client": "^4.8.4"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.3",

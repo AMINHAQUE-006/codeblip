@@ -1,6 +1,6 @@
 export type User = { id: string; name: string; email: string; role: string };
 export type Room = { id: string; name: string; code: string; environment: string; roomRole: string };
-export type Entry = { room: Room; ideUrl: string };
+export type Entry = { room: Room; editorPath: string };
 
 export async function request<T>(path: string, body?: unknown): Promise<T> {
   let response: Response;
